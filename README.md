@@ -2,7 +2,7 @@
 
 This repository publishes the [PiccoloRTC](https://github.com/GetStream/PiccoloRTC) Android AAR to the [Stream Maven repository](https://browse.stream-io-repo.com/releases/).
 
-PiccoloRTC builds the AAR and attaches it to each of its GitHub releases as `piccolo-<version>.aar`. This repository holds no binaries: the publish workflow downloads the AAR from the upstream release, signs it and publishes it with the same coordinates and dependencies as the upstream POM.
+PiccoloRTC builds the AAR and attaches it to each of its GitHub releases as `piccolo-<version>.aar`. This repository holds no binaries: the publish workflow downloads the AAR from the upstream release, signs it and publishes it as `io.getstream.piccolo:piccolo-rtc-android`, with the same dependencies as the upstream POM.
 
 ## Maven Dependency
 
@@ -22,14 +22,14 @@ Then add the dependency:
 
 ```kotlin
 dependencies {
-    implementation("io.getstream.piccolo:piccolo:2.1.4")
+    implementation("io.getstream.piccolo:piccolo-rtc-android:2.1.4")
 }
 ```
 
 Snapshots are on `https://snapshots.stream-io-repo.com` as `<version>-SNAPSHOT`.
 
 - **Group ID**: `io.getstream.piccolo`
-- **Artifact ID**: `piccolo`
+- **Artifact ID**: `piccolo-rtc-android`
 - **Dependency**: `org.jetbrains.kotlin:kotlin-stdlib`, version in `piccoloKotlinStdlibVersion` in [gradle.properties](gradle.properties)
 - **Versions**: see the [releases page](https://github.com/GetStream/piccolo-rtc-android/releases)
 

@@ -142,7 +142,7 @@ jobs:
 
           already_published=false
           if [ "$PRE_RELEASE" != "true" ]; then
-            path="io/getstream/piccolo/piccolo/$version/piccolo-$version.pom"
+            path="io/getstream/piccolo/piccolo-rtc-android/$version/piccolo-rtc-android-$version.pom"
             repositories=("https://stream-io-repo.com")
             if [[ "$PUBLISH_TARGETS" == *central* ]]; then
               repositories+=("https://repo1.maven.org/maven2")
@@ -152,7 +152,7 @@ jobs:
                 --write-out '%{http_code}' "$repository/$path" || true)"
               case "$status" in
                 200)
-                  echo "::notice::io.getstream.piccolo:piccolo:$version is already published to $repository, nothing to do"
+                  echo "::notice::io.getstream.piccolo:piccolo-rtc-android:$version is already published to $repository, nothing to do"
                   already_published=true
                   ;;
                 404) ;;
@@ -331,11 +331,11 @@ jobs:
       - name: Wait for Maven artifact availability
         if: ${{ steps.resolve.outputs.already_published != 'true' && contains(inputs.publish-targets, 'central') }}
         run: |
-          base="io/getstream/piccolo/piccolo/$published_version"
+          base="io/getstream/piccolo/piccolo-rtc-android/$published_version"
           if [ "$SNAPSHOT" == "true" ]; then
             url="https://central.sonatype.com/repository/maven-snapshots/$base/maven-metadata.xml"
           else
-            url="https://repo1.maven.org/maven2/$base/piccolo-$published_version.aar"
+            url="https://repo1.maven.org/maven2/$base/piccolo-rtc-android-$published_version.aar"
           fi
           deadline=$((SECONDS + 600))
           until curl --fail --silent --head --output /dev/null "$url"; do
@@ -521,7 +521,7 @@ jobs:
           if [ "$TARGETS" == "streamRepo" ]; then
             cat > notes.md <<EOF
           > [!IMPORTANT]
-          > **\`io.getstream.piccolo:piccolo\` \`$VERSION\` is published to the Stream Maven repository, not Maven Central.**
+          > **\`io.getstream.piccolo:piccolo-rtc-android\` \`$VERSION\` is published to the Stream Maven repository, not Maven Central.**
           >
           > \`\`\`kotlin
           > // settings.gradle.kts
@@ -539,7 +539,7 @@ jobs:
           printf '%s\n' \
             "Built from upstream [GetStream/PiccoloRTC@${UPSTREAM_TAG}](https://github.com/GetStream/PiccoloRTC/releases/tag/${UPSTREAM_TAG})." \
             "" \
-            "Maven coordinate: \`io.getstream.piccolo:piccolo:${VERSION}\`" >> notes.md
+            "Maven coordinate: \`io.getstream.piccolo:piccolo-rtc-android:${VERSION}\`" >> notes.md
 
           gh release create "$VERSION" \
             --repo "$GITHUB_REPOSITORY" \
@@ -577,12 +577,12 @@ jobs:
           webhook-type: incoming-webhook
           errors: true
           payload: |
-            text: ":android: Released io.getstream.piccolo:piccolo ${{ needs.publish.outputs.published_version }} for ${{ github.repository }}"
+            text: ":android: Released io.getstream.piccolo:piccolo-rtc-android ${{ needs.publish.outputs.published_version }} for ${{ github.repository }}"
             blocks:
               - type: "section"
                 text:
                   type: "mrkdwn"
-                  text: ":rocket: *Released `io.getstream.piccolo:piccolo` `${{ needs.publish.outputs.published_version }}`* for `${{ github.repository }}` to `${{ inputs.publish-targets }}`"
+                  text: ":rocket: *Released `io.getstream.piccolo:piccolo-rtc-android` `${{ needs.publish.outputs.published_version }}`* for `${{ github.repository }}` to `${{ inputs.publish-targets }}`"
               - type: "context"
                 elements:
                   - type: "mrkdwn"
