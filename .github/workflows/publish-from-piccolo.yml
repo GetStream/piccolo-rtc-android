@@ -1,0 +1,464 @@
+name: Publish from PiccoloRTC
+run-name: Publish PiccoloRTC Android from ${{ inputs.piccolo_release_url }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      piccolo_release_url:
+        description: "Upstream GetStream/PiccoloRTC release URL, e.g. https://github.com/GetStream/PiccoloRTC/releases/tag/2.1.4"
+        required: true
+      pre_release:
+        description: "Publish as X.Y.Z-SNAPSHOT to the snapshots channel and mark the GitHub release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+      publish-targets:
+        description: >-
+          Leave as-is. central needs the OSSRH secrets, which this repository
+          does not have.
+        required: false
+        type: choice
+        options:
+          - streamRepo
+          - streamRepo,central
+          - central
+        default: streamRepo
+
+permissions:
+  contents: read
+
+jobs:
+  # Post a "queued for approval" Slack notification before the publish job sits behind the
+  # `maven-publish` environment gate. This job is intentionally ungated so the message lands
+  # immediately and reviewers know there is something to approve.
+  notify-queued:
+    runs-on: { group: github-public-amd64 }
+    env:
+      SLACK_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID != '' }}
+    steps:
+      - name: Extract upstream tag for display
+        id: tag
+        env:
+          URL: ${{ inputs.piccolo_release_url }}
+        run: |
+          stripped="${URL%%[?#]*}"
+          stripped="${stripped%/}"
+          tag="${stripped##*/}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Posted to #android so the broader team sees the gate, not just the CI channel.
+      - name: Notify Slack, queued for approval
+        if: ${{ env.SLACK_CONFIGURED == 'true' }}
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID }}
+          webhook-type: incoming-webhook
+          errors: true
+          payload: |
+            text: ":hourglass_flowing_sand: PiccoloRTC ${{ steps.tag.outputs.tag }} queued for approval"
+            blocks:
+              - type: "section"
+                text:
+                  type: "mrkdwn"
+                  text: ":hourglass_flowing_sand: *PiccoloRTC `${{ steps.tag.outputs.tag }}` queued for approval* for `${{ github.repository }}`"
+              - type: "context"
+                elements:
+                  - type: "mrkdwn"
+                    text: "<${{ inputs.piccolo_release_url }}|Upstream release> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|Approve in Actions>"
+
+  publish:
+    runs-on: { group: github-public-amd64 }
+    environment: maven-publish
+    needs: notify-queued
+    env:
+      SLACK_CICD_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD != '' }}
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      published_version: ${{ steps.resolve.outputs.published_version }}
+      already_published: ${{ steps.resolve.outputs.already_published }}
+
+    steps:
+      # Validate the upstream release URL, extract its tag and derive the published version.
+      # A release version cannot be published twice: when the Stream repository already has it,
+      # the run stops here without failing. Any answer other than found or missing fails it.
+      - name: Resolve PiccoloRTC release
+        id: resolve
+        env:
+          PICCOLO_RELEASE_URL: ${{ inputs.piccolo_release_url }}
+          PRE_RELEASE: ${{ inputs.pre_release }}
+          PUBLISH_TARGETS: ${{ inputs.publish-targets }}
+        run: |
+          set -euo pipefail
+          prefix="https://github.com/GetStream/PiccoloRTC/releases/tag/"
+          url="${PICCOLO_RELEASE_URL%%[?#]*}"
+          url="${url%/}"
+          if [[ "$url" != "$prefix"* ]]; then
+            echo "::error::Release URL must be under $prefix"
+            exit 1
+          fi
+          tag="${url#"$prefix"}"
+          version="${tag#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$tag' is not a major.minor.patch version"
+            exit 1
+          fi
+
+          published_version="$version"
+          if [ "$PRE_RELEASE" == "true" ]; then
+            published_version="$version-SNAPSHOT"
+          fi
+
+          already_published=false
+          if [ "$PRE_RELEASE" != "true" ]; then
+            path="io/getstream/piccolo/piccolo/$version/piccolo-$version.pom"
+            repositories=("https://stream-io-repo.com")
+            if [[ "$PUBLISH_TARGETS" == *central* ]]; then
+              repositories+=("https://repo1.maven.org/maven2")
+            fi
+            for repository in "${repositories[@]}"; do
+              status="$(curl --silent --show-error --head --output /dev/null --max-time 30 \
+                --write-out '%{http_code}' "$repository/$path" || true)"
+              case "$status" in
+                200)
+                  echo "::notice::io.getstream.piccolo:piccolo:$version is already published to $repository, nothing to do"
+                  already_published=true
+                  ;;
+                404) ;;
+                *)
+                  echo "::error::Unexpected HTTP status '$status' for $repository/$path"
+                  exit 1
+                  ;;
+              esac
+            done
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "published_version=$published_version"
+            echo "already_published=$already_published"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout this repo
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Fail before downloading or publishing if this published version has already been tagged.
+      - name: Check release tag does not exist
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.published_version }}
+        run: |
+          if git ls-remote --exit-code --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Tag $RELEASE_TAG already exists"
+            exit 1
+          fi
+
+      # The published POM must declare what the upstream POM declares. Upstream keeps its POMs on
+      # the maven branch; a release without one there only gets a warning.
+      - name: Check dependencies against the upstream POM
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          url="https://raw.githubusercontent.com/GetStream/PiccoloRTC/maven/io/getstream/piccolo/piccolo/$VERSION/piccolo-$VERSION.pom"
+          status="$(curl --silent --show-error --output "$RUNNER_TEMP/upstream.pom" --max-time 30 \
+            --write-out '%{http_code}' "$url" || true)"
+          case "$status" in
+            200) ;;
+            404)
+              echo "::warning::No upstream POM for $VERSION, dependencies not checked"
+              exit 0
+              ;;
+            *)
+              echo "::error::Unexpected HTTP status '$status' for $url"
+              exit 1
+              ;;
+          esac
+          expected="org.jetbrains.kotlin:kotlin-stdlib:$(sed -n 's/^piccoloKotlinStdlibVersion=//p' gradle.properties):compile"
+          actual="$(python3 -I - "$RUNNER_TEMP/upstream.pom" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+          root = ET.parse(sys.argv[1]).getroot()
+          for dep in root.findall("m:dependencies/m:dependency", ns):
+              fields = [dep.findtext(f"m:{name}", default="", namespaces=ns) for name in ("groupId", "artifactId", "version")]
+              fields.append(dep.findtext("m:scope", default="compile", namespaces=ns))
+              print(":".join(fields))
+          PY
+          )"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Upstream POM declares '$actual' but this repository publishes '$expected'. Update piccoloKotlinStdlibVersion in gradle.properties."
+            exit 1
+          fi
+          echo "Dependencies match the upstream POM: $actual"
+
+      # Install the Java toolchain required by the Gradle publish tasks.
+      - name: Set up JDK 17
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      # The AAR comes from the upstream release at run time and is never committed here.
+      - name: Download AAR artifact
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          gh release download "$TAG" -R GetStream/PiccoloRTC -p 'piccolo-*.aar' -D artifacts
+          shopt -s nullglob
+          aars=(artifacts/piccolo-*.aar)
+          if [ "${#aars[@]}" -ne 1 ]; then
+            echo "::error::Expected one piccolo-*.aar on the upstream release $TAG, found ${#aars[@]}"
+            exit 1
+          fi
+          echo "AAR artifact found: $(ls -la "${aars[0]}")"
+          sha256sum "${aars[0]}"
+          echo "ORG_GRADLE_PROJECT_piccoloAar=$GITHUB_WORKSPACE/${aars[0]}" >> "$GITHUB_ENV"
+
+      # Export the version and snapshot flag for Gradle and the remaining steps.
+      - name: Set version and snapshot variables
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+          SNAPSHOT: ${{ inputs.pre_release }}
+          PUBLISHED_VERSION: ${{ steps.resolve.outputs.published_version }}
+          PUBLISH_TARGETS: ${{ inputs.publish-targets }}
+        run: |
+          {
+            echo "SNAPSHOT=$SNAPSHOT"
+            echo "published_version=$PUBLISHED_VERSION"
+            echo "ORG_GRADLE_PROJECT_version=$VERSION"
+            echo "ORG_GRADLE_PROJECT_SNAPSHOT=$SNAPSHOT"
+            # An env var rather than -P, so a value with a space cannot split into a second argument.
+            echo "ORG_GRADLE_PROJECT_streamPublishTargets=$PUBLISH_TARGETS"
+          } >> "$GITHUB_ENV"
+          echo "Version: $VERSION"
+          echo "Snapshot: $SNAPSHOT"
+          echo "Published version: $PUBLISHED_VERSION"
+
+      # Show the exact artifact and coordinates Gradle is about to publish.
+      - name: Print artifacts to be published
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        run: ./gradlew printAllArtifacts
+
+      # Publish the AAR and generated companion artifacts to every selected target:
+      # Maven Central directly, and/or a staged tree for the Stream repository upload job.
+      - name: Publish
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.OSSRH_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.OSSRH_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_KEY_ID }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_RELEASE_SIGNING_ENABLED: true
+        run: ./gradlew publish
+
+      # Give Maven Central a chance to serve the published artifact before tagging the release.
+      - name: Wait for Maven artifact availability
+        if: ${{ steps.resolve.outputs.already_published != 'true' && contains(inputs.publish-targets, 'central') }}
+        run: |
+          base="io/getstream/piccolo/piccolo/$published_version"
+          if [ "$SNAPSHOT" == "true" ]; then
+            url="https://central.sonatype.com/repository/maven-snapshots/$base/maven-metadata.xml"
+          else
+            url="https://repo1.maven.org/maven2/$base/piccolo-$published_version.aar"
+          fi
+          deadline=$((SECONDS + 600))
+          until curl --fail --silent --head --output /dev/null "$url"; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::warning::Timed out waiting for Maven Central, continuing because its sync can take longer."
+              exit 0
+            fi
+            echo "Not available yet, retrying in 30 seconds..."
+            sleep 30
+          done
+          echo "Available on Maven Central."
+
+      # Handed to a job that has never seen the signing key, the reason Gradle stages to a
+      # directory instead of writing to the bucket itself.
+      - name: Hand the staged tree to the upload job
+        if: ${{ steps.resolve.outputs.already_published != 'true' && contains(inputs.publish-targets, 'streamRepo') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stream-repo-staged
+          path: build/staged-repo
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Notify Slack on publish failure
+        if: ${{ failure() && env.SLACK_CICD_CONFIGURED == 'true' }}
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook-type: incoming-webhook
+          errors: true
+          payload: |
+            text: ":x: PiccoloRTC publish failed for ${{ github.repository }}"
+            blocks:
+              - type: "section"
+                text:
+                  type: "mrkdwn"
+                  text: ":x: *PiccoloRTC publish failed* for `${{ github.repository }}`"
+              - type: "context"
+                elements:
+                  - type: "mrkdwn"
+                    text: "<${{ inputs.piccolo_release_url }}|Upstream release> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
+
+  # Separate job: secrets are injected per job, so this one holds the R2 credential and never the
+  # signing key, and the publish job holds the signing key and never the R2 credential.
+  upload:
+    needs: publish
+    if: ${{ needs.publish.outputs.already_published != 'true' && contains(inputs.publish-targets, 'streamRepo') }}
+    runs-on: { group: github-public-amd64 }
+    env:
+      SLACK_CICD_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD != '' }}
+    steps:
+      - name: Download the staged tree
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stream-repo-staged
+          path: build/staged-repo
+
+      - name: Publish to the Stream repository
+        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@f881c15e7995320ec84e055a145321e9e963d4bc # v1.12.0
+        with:
+          staged-directory: build/staged-repo
+          run-id: gh-${{ github.run_id }}-${{ github.run_attempt }}
+          channel: ${{ inputs.pre_release && 'snapshots' || 'releases' }}
+          endpoint: ${{ secrets.STREAM_REPO_ENDPOINT }}
+          bucket: ${{ secrets.STREAM_REPO_BUCKET }}
+          access-key-id: ${{ secrets.STREAM_REPO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.STREAM_REPO_SECRET_ACCESS_KEY }}
+
+      - name: Notify Slack on upload failure
+        if: ${{ failure() && env.SLACK_CICD_CONFIGURED == 'true' }}
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook-type: incoming-webhook
+          errors: true
+          payload: |
+            text: ":x: PiccoloRTC ${{ needs.publish.outputs.published_version }} upload to the Stream repository failed for ${{ github.repository }}"
+            blocks:
+              - type: "section"
+                text:
+                  type: "mrkdwn"
+                  text: |-
+                    :x: *PiccoloRTC `${{ needs.publish.outputs.published_version }}` upload to the Stream repository failed* for `${{ github.repository }}`
+                    No GitHub release was created. Re-run the failed job within a day, while the staged tree is still kept.
+              - type: "context"
+                elements:
+                  - type: "mrkdwn"
+                    text: "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
+
+  # The GitHub release (and its tag) only once the artifact is actually resolvable: after the
+  # upload when the Stream repository is a target, straight after publish when it is not.
+  release:
+    needs: [publish, upload]
+    if: >-
+      ${{ always()
+          && needs.publish.result == 'success'
+          && needs.publish.outputs.already_published != 'true'
+          && (needs.upload.result == 'success' || needs.upload.result == 'skipped') }}
+    runs-on: { group: github-public-amd64 }
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.publish.outputs.published_version }}
+      UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
+      PRE_RELEASE: ${{ inputs.pre_release }}
+      TARGETS: ${{ inputs.publish-targets }}
+      SLACK_CICD_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD != '' }}
+    steps:
+      # The release tag is created on the dispatched commit as part of this step.
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prerelease_flag=()
+          if [ "$PRE_RELEASE" == "true" ]; then
+            prerelease_flag=(--prerelease)
+          fi
+
+          : > notes.md
+          # Customers need one line of setup to see a version that is not on Central.
+          if [ "$TARGETS" == "streamRepo" ]; then
+            cat > notes.md <<EOF
+          > [!IMPORTANT]
+          > **\`io.getstream.piccolo:piccolo\` \`$VERSION\` is published to the Stream Maven repository, not Maven Central.**
+          >
+          > \`\`\`kotlin
+          > // settings.gradle.kts
+          > dependencyResolutionManagement {
+          >     repositories {
+          >         google()
+          >         mavenCentral()
+          >         maven("https://stream-io-repo.com")
+          >     }
+          > }
+          > \`\`\`
+
+          EOF
+          fi
+          printf '%s\n' \
+            "Built from upstream [GetStream/PiccoloRTC@${UPSTREAM_TAG}](https://github.com/GetStream/PiccoloRTC/releases/tag/${UPSTREAM_TAG})." \
+            "" \
+            "Maven coordinate: \`io.getstream.piccolo:piccolo:${VERSION}\`" >> notes.md
+
+          gh release create "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$VERSION" \
+            --target "$GITHUB_SHA" \
+            --notes-file notes.md \
+            "${prerelease_flag[@]}"
+
+      - name: Notify Slack on publish success
+        if: ${{ env.SLACK_CICD_CONFIGURED == 'true' }}
+        continue-on-error: true
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook-type: incoming-webhook
+          errors: true
+          payload: |
+            text: ":android: Released io.getstream.piccolo:piccolo ${{ needs.publish.outputs.published_version }} for ${{ github.repository }}"
+            blocks:
+              - type: "section"
+                text:
+                  type: "mrkdwn"
+                  text: ":rocket: *Released `io.getstream.piccolo:piccolo` `${{ needs.publish.outputs.published_version }}`* for `${{ github.repository }}` to `${{ inputs.publish-targets }}`"
+              - type: "context"
+                elements:
+                  - type: "mrkdwn"
+                    text: "<${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.publish.outputs.published_version }}|Release notes> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|run>"
+
+      - name: Notify Slack on release failure
+        if: ${{ failure() && env.SLACK_CICD_CONFIGURED == 'true' }}
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook-type: incoming-webhook
+          errors: true
+          payload: |
+            text: ":x: PiccoloRTC ${{ needs.publish.outputs.published_version }} is published but the GitHub release failed for ${{ github.repository }}"
+            blocks:
+              - type: "section"
+                text:
+                  type: "mrkdwn"
+                  text: ":x: *PiccoloRTC `${{ needs.publish.outputs.published_version }}` is published but the GitHub release failed* for `${{ github.repository }}`"
+              - type: "context"
+                elements:
+                  - type: "mrkdwn"
+                    text: "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"

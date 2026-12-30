@@ -1,0 +1,26 @@
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 4
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 4
+    groups:
+      gradle:
+        patterns: ["*"]
+    ignore:
+      # A new major version is an upgrade to plan, so only minor and patch releases are proposed.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
