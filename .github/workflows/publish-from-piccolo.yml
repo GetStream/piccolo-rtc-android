@@ -33,6 +33,9 @@ permissions:
 # The credentials file is passed only to the steps that read secrets, never to Gradle.
 env:
   GCP_WORKLOAD_IDENTITY_PROVIDER: projects/274750220422/locations/global/workloadIdentityPools/github/providers/github-actions
+  # Names the project so the Google client does not look it up: the jobs can read their secrets
+  # but cannot view the project, and that lookup fails the read with a permission error.
+  GOOGLE_CLOUD_PROJECT: stream-secrets-github
 
 jobs:
   # Post a "queued for approval" Slack notification before the publish job sits behind the
