@@ -157,9 +157,9 @@ mavenPublishing {
         }
 
         scm {
-            connection.set("scm:git:git://github.com/GetStream/PiccoloRTC.git")
-            developerConnection.set("scm:git:ssh://github.com:GetStream/PiccoloRTC.git")
-            url.set("https://github.com/GetStream/PiccoloRTC")
+            connection.set("scm:git:git://github.com/GetStream/piccolo-rtc-android.git")
+            developerConnection.set("scm:git:ssh://github.com:GetStream/piccolo-rtc-android.git")
+            url.set("https://github.com/GetStream/piccolo-rtc-android")
         }
     }
 }
