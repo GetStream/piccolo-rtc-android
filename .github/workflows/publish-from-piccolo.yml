@@ -14,8 +14,8 @@ on:
         default: false
       publish-targets:
         description: >-
-          Leave as-is. central needs the OSSRH secrets, which this repository
-          does not have.
+          Leave as-is. central needs the OSSRH secrets, which are not granted to
+          this repository.
         required: false
         type: choice
         options:
@@ -27,14 +27,22 @@ on:
 permissions:
   contents: read
 
+# Secrets come from Google Secret Manager, not from GitHub: each job exchanges its OIDC token
+# for read access to the secrets granted to it. The signing key is granted to the maven-publish
+# environment, the upload credential to stream-repo-upload, the Slack webhooks to the repository.
+# The credentials file is passed only to the steps that read secrets, never to Gradle.
+env:
+  GCP_WORKLOAD_IDENTITY_PROVIDER: projects/274750220422/locations/global/workloadIdentityPools/github/providers/github-actions
+
 jobs:
   # Post a "queued for approval" Slack notification before the publish job sits behind the
   # `maven-publish` environment gate. This job is intentionally ungated so the message lands
   # immediately and reviewers know there is something to approve.
   notify-queued:
     runs-on: { group: github-public-amd64 }
-    env:
-      SLACK_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID != '' }}
+    permissions:
+      contents: read
+      id-token: write # exchanged for read access to the job's secrets
     steps:
       - name: Extract upstream tag for display
         id: tag
@@ -46,12 +54,32 @@ jobs:
           tag="${stripped##*/}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+      # A Slack problem must not block the publish job, which needs this one.
+      - name: Authenticate to Google Cloud
+        id: auth
+        continue-on-error: true
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Read the Slack webhook
+        id: slack
+        if: ${{ steps.auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            webhook:stream-secrets-github/android-publish__SLACK_WEBHOOK_ANDROID
+
       # Posted to #android so the broader team sees the gate, not just the CI channel.
       - name: Notify Slack, queued for approval
-        if: ${{ env.SLACK_CONFIGURED == 'true' }}
+        if: ${{ steps.slack.outputs.webhook != '' }}
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID }}
+          webhook: ${{ steps.slack.outputs.webhook }}
           webhook-type: incoming-webhook
           errors: true
           payload: |
@@ -70,8 +98,9 @@ jobs:
     runs-on: { group: github-public-amd64 }
     environment: maven-publish
     needs: notify-queued
-    env:
-      SLACK_CICD_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD != '' }}
+    permissions:
+      contents: read
+      id-token: write # exchanged for read access to the job's secrets
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       published_version: ${{ steps.resolve.outputs.published_version }}
@@ -251,16 +280,47 @@ jobs:
         if: ${{ steps.resolve.outputs.already_published != 'true' }}
         run: ./gradlew printAllArtifacts
 
+      - name: Authenticate to Google Cloud
+        id: auth
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Read the signing key
+        id: signing
+        if: ${{ steps.resolve.outputs.already_published != 'true' }}
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            key_id:stream-secrets-github/maven-signing__SIGNING_KEY_ID
+            password:stream-secrets-github/maven-signing__SIGNING_PASSWORD
+            key:stream-secrets-github/maven-signing__SIGNING_KEY
+
+      - name: Read the Maven Central credentials
+        id: central
+        if: ${{ steps.resolve.outputs.already_published != 'true' && contains(inputs.publish-targets, 'central') }}
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            username:stream-secrets-github/android-publish__OSSRH_USERNAME
+            password:stream-secrets-github/android-publish__OSSRH_PASSWORD
+
       # Publish the AAR and generated companion artifacts to every selected target:
       # Maven Central directly, and/or a staged tree for the Stream repository upload job.
       - name: Publish
         if: ${{ steps.resolve.outputs.already_published != 'true' }}
         env:
-          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.OSSRH_USERNAME }}
-          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.OSSRH_PASSWORD }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_KEY_ID }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
-          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ steps.central.outputs.username }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ steps.central.outputs.password }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ steps.signing.outputs.key_id }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ steps.signing.outputs.password }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ steps.signing.outputs.key }}
           ORG_GRADLE_PROJECT_RELEASE_SIGNING_ENABLED: true
         run: ./gradlew publish
 
@@ -296,11 +356,31 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+      - name: Authenticate to Google Cloud for Slack
+        id: slack-auth
+        if: ${{ failure() }}
+        continue-on-error: true
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Read the Slack webhook
+        id: slack
+        if: ${{ failure() && steps.slack-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.slack-auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            webhook:stream-secrets-github/android-publish__SLACK_WEBHOOK_ANDROID_CICD
+
       - name: Notify Slack on publish failure
-        if: ${{ failure() && env.SLACK_CICD_CONFIGURED == 'true' }}
+        if: ${{ failure() && steps.slack.outputs.webhook != '' }}
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook: ${{ steps.slack.outputs.webhook }}
           webhook-type: incoming-webhook
           errors: true
           payload: |
@@ -315,14 +395,16 @@ jobs:
                   - type: "mrkdwn"
                     text: "<${{ inputs.piccolo_release_url }}|Upstream release> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
 
-  # Separate job: secrets are injected per job, so this one holds the R2 credential and never the
-  # signing key, and the publish job holds the signing key and never the R2 credential.
+  # Separate job in its own environment: secrets are granted per environment, so this one can read
+  # the R2 credential and never the signing key, and the publish job the reverse.
   upload:
     needs: publish
     if: ${{ needs.publish.outputs.already_published != 'true' && contains(inputs.publish-targets, 'streamRepo') }}
     runs-on: { group: github-public-amd64 }
-    env:
-      SLACK_CICD_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD != '' }}
+    environment: stream-repo-upload
+    permissions:
+      contents: read
+      id-token: write # exchanged for read access to the job's secrets
     steps:
       - name: Download the staged tree
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -330,22 +412,61 @@ jobs:
           name: stream-repo-staged
           path: build/staged-repo
 
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Read the Stream repository credential
+        id: repo
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            endpoint:stream-secrets-github/android-publish__STREAM_REPO_ENDPOINT
+            bucket:stream-secrets-github/android-publish__STREAM_REPO_BUCKET
+            access_key_id:stream-secrets-github/android-publish__STREAM_REPO_ACCESS_KEY_ID
+            secret_access_key:stream-secrets-github/android-publish__STREAM_REPO_SECRET_ACCESS_KEY
+
       - name: Publish to the Stream repository
         uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@f881c15e7995320ec84e055a145321e9e963d4bc # v1.12.0
         with:
           staged-directory: build/staged-repo
           run-id: gh-${{ github.run_id }}-${{ github.run_attempt }}
           channel: ${{ inputs.pre_release && 'snapshots' || 'releases' }}
-          endpoint: ${{ secrets.STREAM_REPO_ENDPOINT }}
-          bucket: ${{ secrets.STREAM_REPO_BUCKET }}
-          access-key-id: ${{ secrets.STREAM_REPO_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.STREAM_REPO_SECRET_ACCESS_KEY }}
+          endpoint: ${{ steps.repo.outputs.endpoint }}
+          bucket: ${{ steps.repo.outputs.bucket }}
+          access-key-id: ${{ steps.repo.outputs.access_key_id }}
+          secret-access-key: ${{ steps.repo.outputs.secret_access_key }}
+
+      - name: Authenticate to Google Cloud for Slack
+        id: slack-auth
+        if: ${{ failure() }}
+        continue-on-error: true
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Read the Slack webhook
+        id: slack
+        if: ${{ failure() && steps.slack-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.slack-auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            webhook:stream-secrets-github/android-publish__SLACK_WEBHOOK_ANDROID_CICD
 
       - name: Notify Slack on upload failure
-        if: ${{ failure() && env.SLACK_CICD_CONFIGURED == 'true' }}
+        if: ${{ failure() && steps.slack.outputs.webhook != '' }}
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook: ${{ steps.slack.outputs.webhook }}
           webhook-type: incoming-webhook
           errors: true
           payload: |
@@ -374,12 +495,12 @@ jobs:
     runs-on: { group: github-public-amd64 }
     permissions:
       contents: write
+      id-token: write # exchanged for read access to the job's secrets
     env:
       VERSION: ${{ needs.publish.outputs.published_version }}
       UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
       PRE_RELEASE: ${{ inputs.pre_release }}
       TARGETS: ${{ inputs.publish-targets }}
-      SLACK_CICD_CONFIGURED: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD != '' }}
     steps:
       # The release tag is created on the dispatched commit as part of this step.
       - name: Create GitHub release
@@ -424,12 +545,32 @@ jobs:
             --notes-file notes.md \
             "${prerelease_flag[@]}"
 
+      - name: Authenticate to Google Cloud for Slack
+        id: slack-auth
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          export_environment_variables: false
+
+      - name: Read the Slack webhook
+        id: slack
+        if: ${{ !cancelled() && steps.slack-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.slack-auth.outputs.credentials_file_path }}
+        with:
+          secrets: |-
+            webhook:stream-secrets-github/android-publish__SLACK_WEBHOOK_ANDROID_CICD
+
       - name: Notify Slack on publish success
-        if: ${{ env.SLACK_CICD_CONFIGURED == 'true' }}
+        if: ${{ steps.slack.outputs.webhook != '' }}
         continue-on-error: true
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook: ${{ steps.slack.outputs.webhook }}
           webhook-type: incoming-webhook
           errors: true
           payload: |
@@ -445,10 +586,10 @@ jobs:
                     text: "<${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.publish.outputs.published_version }}|Release notes> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|run>"
 
       - name: Notify Slack on release failure
-        if: ${{ failure() && env.SLACK_CICD_CONFIGURED == 'true' }}
+        if: ${{ failure() && steps.slack.outputs.webhook != '' }}
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
+          webhook: ${{ steps.slack.outputs.webhook }}
           webhook-type: incoming-webhook
           errors: true
           payload: |
