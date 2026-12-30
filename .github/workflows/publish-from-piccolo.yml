@@ -296,9 +296,9 @@ jobs:
           GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
         with:
           secrets: |-
-            key_id:stream-secrets-github/android-publish__SIGNING_KEY_ID
-            password:stream-secrets-github/android-publish__SIGNING_PASSWORD
-            key:stream-secrets-github/android-publish__SIGNING_KEY
+            key_id:stream-secrets-github/maven-signing__SIGNING_KEY_ID
+            password:stream-secrets-github/maven-signing__SIGNING_PASSWORD
+            key:stream-secrets-github/maven-signing__SIGNING_KEY
 
       - name: Read the Maven Central credentials
         id: central
