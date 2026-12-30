@@ -12,7 +12,7 @@ repositories {
 }
 
 val mavenGroupId = "io.getstream.piccolo"
-val mavenArtifactId = "piccolo"
+val mavenArtifactId = "piccolo-rtc-android"
 val kotlinStdlibVersion = providers.gradleProperty("piccoloKotlinStdlibVersion").get()
 
 private val isSnapshot = project.findProperty("SNAPSHOT")?.toString()?.toBoolean() == true
