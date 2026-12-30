@@ -38,9 +38,11 @@ Snapshots are on `https://snapshots.stream-io-repo.com` as `<version>-SNAPSHOT`.
 Run the **Publish from PiccoloRTC** workflow (`.github/workflows/publish-from-piccolo.yml`) with the upstream release URL, for example `https://github.com/GetStream/PiccoloRTC/releases/tag/2.1.4`.
 
 - `pre_release` publishes `<version>-SNAPSHOT` to the snapshots channel and marks the GitHub release as a pre-release.
-- `publish-targets` stays on `streamRepo`. Maven Central needs OSSRH secrets that this repository does not have.
+- `publish-targets` stays on `streamRepo`. Maven Central needs OSSRH secrets that are not granted to this repository.
 
 The `publish` job waits for approval in the `maven-publish` environment, then signs the artifacts and stages a Maven tree. The `upload` job sends the tree to the Stream repository without access to the signing key. The `release` job then creates the GitHub release for the version in this repository.
+
+The workflow uses no GitHub Actions secrets. Each job reads its own from Google Secret Manager with its OIDC token: the signing key is readable only from the `maven-publish` environment, the upload credential only from `stream-repo-upload`.
 
 A version that is already on the Stream repository is skipped. The run fails if the kotlin-stdlib version in the upstream POM differs from `piccoloKotlinStdlibVersion`, so update that property when upstream changes it.
 
